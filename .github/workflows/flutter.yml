@@ -27,6 +27,18 @@ jobs:
       - name: Install Dependencies
         run: flutter pub get
 
+      - name: Configure Android Signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PROPERTIES: ${{ secrets.ANDROID_KEYSTORE_PROPERTIES }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PROPERTIES" ]; then
+            echo "ERROR: Android signing secrets are not configured" >&2
+            exit 1
+          fi
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > android/app/runova-release-key.jks
+          echo "$ANDROID_KEYSTORE_PROPERTIES" > android/key.properties
+
       - name: Build APK
         run: flutter build apk --release
 
