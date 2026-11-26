@@ -1,5 +1,4 @@
 import 'dart:convert';
-import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/bank_account.dart';
 import '../models/ai_settings.dart';
@@ -67,7 +66,6 @@ class AuthNotifier extends StateNotifier<AppUser?> {
       await       _ref.read(accountsProvider.notifier).load(state!.id);
       _ref.read(commissionConfigsProvider.notifier).load(state!.id);
       _ref.read(aiSettingsProvider.notifier).load(state!.id);
-      await _ref.read(balancesProvider.notifier).repairBalanceChain(state!.id);
     }
   }
 
@@ -91,7 +89,6 @@ class AuthNotifier extends StateNotifier<AppUser?> {
       await       _ref.read(accountsProvider.notifier).load(user.id);
       _ref.read(commissionConfigsProvider.notifier).load(user.id);
       _ref.read(aiSettingsProvider.notifier).load(user.id);
-      await _ref.read(balancesProvider.notifier).repairBalanceChain(user.id);
     }
     return user != null;
   }
@@ -305,132 +302,6 @@ class BalancesNotifier extends StateNotifier<Map<String, DailyBalance>> {
       }
     }
     return best;
-  }
-
-  /// Heals balance records affected by the old zero-fallback bug: a day whose
-  /// opening is 0 while the previous day's closing is not.
-  ///
-  /// Deliberately surgical:
-  /// - Only the zero-bug signature (opening == 0, previous closing != 0) is
-  ///   corrected. Legitimate manual correction jumps are left untouched —
-  ///   forcing every link to chain erased those corrections and cascaded into
-  ///   negative balances.
-  /// - The correction is applied as a shift to that day and every later day
-  ///   (opening and closing alike), so each day's transaction delta and every
-  ///   manual correction is preserved.
-  /// - Transactions are never replayed here (replay diverges from stored
-  ///   history on days where transactions were edited or deleted).
-  Future<void> repairBalanceChain(String userId) async {
-    final hive = _ref.read(hiveServiceProvider);
-    final all = <String, DailyBalance>{};
-    for (final b in hive.getAllBalances(userId)) {
-      all[b.dateKey] = b;
-    }
-    all.addAll(state);
-
-    final keys = all.keys.toList()..sort();
-    const eps = 0.005;
-
-    double aepsShift = 0;
-    double hasibulShift = 0;
-    double runaShift = 0;
-    final customShift = <String, double>{};
-
-    Map<String, double> shiftOpening(Map<String, double> stored) {
-      if (customShift.isEmpty) return stored;
-      final out = Map<String, double>.from(stored);
-      for (final e in customShift.entries) {
-        out[e.key] = (out[e.key] ?? 0) + e.value;
-      }
-      return out;
-    }
-
-    Map<String, double> shiftClosing(Map<String, double> stored) {
-      if (customShift.isEmpty || stored.isEmpty) return stored;
-      return {
-        for (final e in stored.entries)
-          e.key: e.value + (customShift[e.key] ?? 0),
-      };
-    }
-
-    DailyBalance? prev; // previous day, already shifted
-
-    for (final key in keys) {
-      final stored = all[key]!;
-
-      if (prev != null) {
-        // Zero-bug signature: stored opening is 0 although the previous day
-        // ended with a non-zero balance. The whole day (and every later day)
-        // is understated by the previous closing amount.
-        if (stored.aepsOpeningBalance.abs() < eps &&
-            prev.aepsClosingBalance.abs() >= eps) {
-          aepsShift = prev.aepsClosingBalance;
-        }
-        if (stored.hasibulOpeningBalance.abs() < eps &&
-            prev.hasibulClosingBalance.abs() >= eps) {
-          hasibulShift = prev.hasibulClosingBalance;
-        }
-        if (stored.runaLailaOpeningBalance.abs() < eps &&
-            prev.runaLailaClosingBalance.abs() >= eps) {
-          runaShift = prev.runaLailaClosingBalance;
-        }
-        final prevCustom = prev.customClosingBalances.isNotEmpty
-            ? prev.customClosingBalances
-            : prev.customOpeningBalances;
-        for (final e in prevCustom.entries) {
-          final opening = stored.customOpeningBalances[e.key] ?? 0;
-          if (opening.abs() < eps && e.value.abs() >= eps) {
-            customShift[e.key] = e.value;
-          }
-        }
-      }
-
-      final aepsOpen = stored.aepsOpeningBalance + aepsShift;
-      final aepsClose = stored.aepsClosingBalance + aepsShift;
-      final hasibulOpen = stored.hasibulOpeningBalance + hasibulShift;
-      final hasibulClose = stored.hasibulClosingBalance + hasibulShift;
-      final runaOpen = stored.runaLailaOpeningBalance + runaShift;
-      final runaClose = stored.runaLailaClosingBalance + runaShift;
-      final openCustom = shiftOpening(stored.customOpeningBalances);
-      final closeCustom = shiftClosing(stored.customClosingBalances);
-
-      final changed = (aepsOpen - stored.aepsOpeningBalance).abs() >= eps ||
-          (aepsClose - stored.aepsClosingBalance).abs() >= eps ||
-          (hasibulOpen - stored.hasibulOpeningBalance).abs() >= eps ||
-          (hasibulClose - stored.hasibulClosingBalance).abs() >= eps ||
-          (runaOpen - stored.runaLailaOpeningBalance).abs() >= eps ||
-          (runaClose - stored.runaLailaClosingBalance).abs() >= eps ||
-          !_mapsEqual(openCustom, stored.customOpeningBalances) ||
-          !_mapsEqual(closeCustom, stored.customClosingBalances);
-
-      if (changed) {
-        debugPrint('repairBalanceChain: shifting $key');
-        final fixed = stored.copyWith(
-          aepsOpeningBalance: aepsOpen,
-          aepsClosingBalance: aepsClose,
-          hasibulOpeningBalance: hasibulOpen,
-          hasibulClosingBalance: hasibulClose,
-          runaLailaOpeningBalance: runaOpen,
-          runaLailaClosingBalance: runaClose,
-          customOpeningBalances: openCustom,
-          customClosingBalances: closeCustom,
-        );
-        await hive.saveBalance(fixed);
-        state = {...state, key: fixed};
-        _ref.read(syncServiceProvider).pushBalance(fixed);
-        prev = fixed;
-      } else {
-        prev = stored;
-      }
-    }
-  }
-
-  bool _mapsEqual(Map<String, double> a, Map<String, double> b) {
-    if (a.length != b.length) return false;
-    for (final e in a.entries) {
-      if (b[e.key] != e.value) return false;
-    }
-    return true;
   }
 
   Future<void> updateOpeningBalances({

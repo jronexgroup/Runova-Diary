@@ -51,8 +51,6 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
       await ref.read(accountsProvider.notifier).load(user.id);
       ref.read(commissionConfigsProvider.notifier).load(user.id);
       ref.read(aiSettingsProvider.notifier).load(user.id);
-      // Heal any balance records broken by the old gap-day bug.
-      await ref.read(balancesProvider.notifier).repairBalanceChain(user.id);
     }
 
     if (!mounted) return;
