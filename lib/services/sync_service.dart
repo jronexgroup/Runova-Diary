@@ -42,12 +42,17 @@ class SyncService {
 
   SyncService(this._hiveService, this._firebaseService);
 
+  /// Whether a pull from Firebase has completed this session.
+  bool _hasPulledOnce = false;
+
   Future<void> init() async {
     _connectivitySubscription = Connectivity()
         .onConnectivityChanged
         .listen((List<ConnectivityResult> results) {
       if (results.any((r) => r != ConnectivityResult.none)) {
-        syncToFirebase();
+        // Pull first so server truth lands locally, THEN push local changes —
+        // prevents stale/zero local data from overwriting the server.
+        syncFromFirebase().whenComplete(() => syncToFirebase());
       }
     });
   }
@@ -92,6 +97,8 @@ class SyncService {
       }
     } catch (e) {
       debugPrint('Sync from Firebase failed: $e');
+    } finally {
+      _hasPulledOnce = true;
     }
   }
 
@@ -107,6 +114,14 @@ class SyncService {
   Future<void> _syncToFirebase({bool full = false}) async {
     final user = _hiveService.getUser();
     if (user == null) return;
+
+    // Guard: never push local data before the first pull of this session —
+    // otherwise a stale/zero local balance could overwrite server truth.
+    // Manual full sync (`full: true`) always runs.
+    if (!full && !_hasPulledOnce) {
+      debugPrint('Delta sync skipped: no pull completed yet this session');
+      return;
+    }
 
     if (full || _needsBaselinePush) {
       await _fullPush(user.id);

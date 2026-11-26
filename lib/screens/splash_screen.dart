@@ -38,12 +38,21 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
     final user = ref.read(authServiceProvider).getCurrentUser();
     if (user != null) {
       ref.read(authProvider.notifier).setUser(user);
+      // Pull from Firebase BEFORE loading local data so today's balance is
+      // never created from stale/empty data (safety timeout: stay offline).
+      try {
+        await ref
+            .read(syncServiceProvider)
+            .syncFromFirebase()
+            .timeout(const Duration(seconds: 15));
+      } catch (_) {}
       ref.read(transactionsProvider.notifier).loadTransactions(user.id);
       ref.read(balancesProvider.notifier).loadBalances(user.id);
       await ref.read(accountsProvider.notifier).load(user.id);
       ref.read(commissionConfigsProvider.notifier).load(user.id);
       ref.read(aiSettingsProvider.notifier).load(user.id);
-      ref.read(syncServiceProvider).syncFromFirebase();
+      // Heal any balance records broken by the old gap-day bug.
+      await ref.read(balancesProvider.notifier).repairBalanceChain(user.id);
     }
 
     if (!mounted) return;

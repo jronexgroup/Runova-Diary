@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../models/bank_account.dart';
 import '../models/ai_settings.dart';
@@ -57,12 +58,16 @@ class AuthNotifier extends StateNotifier<AppUser?> {
     state = user;
     if (state != null) {
       final sync = _ref.read(syncServiceProvider);
-      await sync.syncFromFirebase();
+      // Pull BEFORE loading local data (safety timeout: stay offline).
+      try {
+        await sync.syncFromFirebase().timeout(const Duration(seconds: 15));
+      } catch (_) {}
       _ref.read(transactionsProvider.notifier).loadTransactions(state!.id);
       _ref.read(balancesProvider.notifier).loadBalances(state!.id);
       await       _ref.read(accountsProvider.notifier).load(state!.id);
       _ref.read(commissionConfigsProvider.notifier).load(state!.id);
       _ref.read(aiSettingsProvider.notifier).load(state!.id);
+      await _ref.read(balancesProvider.notifier).repairBalanceChain(state!.id);
     }
   }
 
@@ -77,12 +82,16 @@ class AuthNotifier extends StateNotifier<AppUser?> {
     state = user;
     if (user != null) {
       final sync = _ref.read(syncServiceProvider);
-      await sync.syncFromFirebase();
+      // Pull BEFORE loading local data (safety timeout: stay offline).
+      try {
+        await sync.syncFromFirebase().timeout(const Duration(seconds: 15));
+      } catch (_) {}
       _ref.read(transactionsProvider.notifier).loadTransactions(user.id);
       _ref.read(balancesProvider.notifier).loadBalances(user.id);
       await       _ref.read(accountsProvider.notifier).load(user.id);
       _ref.read(commissionConfigsProvider.notifier).load(user.id);
       _ref.read(aiSettingsProvider.notifier).load(user.id);
+      await _ref.read(balancesProvider.notifier).repairBalanceChain(user.id);
     }
     return user != null;
   }
@@ -256,24 +265,101 @@ class BalancesNotifier extends StateNotifier<Map<String, DailyBalance>> {
     final existing = state[dateKey] ?? hive.getBalance(userId, dateKey);
     if (existing != null) return existing;
 
-    final yesterdayKey = DateTime.parse(dateKey)
-        .subtract(const Duration(days: 1))
-        .dateKey;
-    final yesterday = state[yesterdayKey] ?? hive.getBalance(userId, yesterdayKey);
-    final yesterdayCustom = yesterday?.customClosingBalances ?? yesterday?.customOpeningBalances ?? {};
+    // The app may have been skipped for one or more days, so yesterday's record
+    // can be missing. Look back to the nearest existing record and chain from
+    // its closing balances instead of falling back to 0.
+    final previous = _findLatestBalanceBefore(userId, dateKey);
+    final previousCustom = previous != null
+        ? (previous.customClosingBalances.isNotEmpty
+            ? previous.customClosingBalances
+            : previous.customOpeningBalances)
+        : <String, double>{};
 
     final balance = DailyBalance.create(
       dateKey: dateKey,
       userId: userId,
-      aepsOpeningBalance: yesterday?.aepsClosingBalance ?? aepsOpening,
-      hasibulOpeningBalance: yesterday?.hasibulClosingBalance ?? hasibulOpening,
-      runaLailaOpeningBalance: yesterday?.runaLailaClosingBalance ?? runaLailaOpening,
-      customOpening: yesterdayCustom,
+      aepsOpeningBalance: previous?.aepsClosingBalance ?? aepsOpening,
+      hasibulOpeningBalance: previous?.hasibulClosingBalance ?? hasibulOpening,
+      runaLailaOpeningBalance: previous?.runaLailaClosingBalance ?? runaLailaOpening,
+      customOpening: previousCustom,
     );
     await hive.saveBalance(balance);
     _ref.read(syncServiceProvider).pushBalance(balance);
     state = {...state, dateKey: balance};
     return balance;
+  }
+
+  /// Latest balance record strictly before [dateKey], or null if none exists.
+  DailyBalance? _findLatestBalanceBefore(String userId, String dateKey) {
+    final hive = _ref.read(hiveServiceProvider);
+    final candidates = <String, DailyBalance>{};
+    for (final b in hive.getAllBalances(userId)) {
+      candidates[b.dateKey] = b;
+    }
+    candidates.addAll(state);
+    DailyBalance? best;
+    for (final b in candidates.values) {
+      if (b.dateKey.compareTo(dateKey) < 0 &&
+          (best == null || b.dateKey.compareTo(best.dateKey) > 0)) {
+        best = b;
+      }
+    }
+    return best;
+  }
+
+  /// Heals balance records whose opening balance doesn't chain from the
+  /// nearest previous record (caused by the old bug where a gap day made
+  /// ensureBalance fall back to 0 and push it to Firebase).
+  ///
+  /// Runs chronologically so corrections cascade forward. Safe today because
+  /// opening balances have no manual edit UI.
+  Future<void> repairBalanceChain(String userId) async {
+    final hive = _ref.read(hiveServiceProvider);
+    final all = <String, DailyBalance>{};
+    for (final b in hive.getAllBalances(userId)) {
+      all[b.dateKey] = b;
+    }
+    all.addAll(state);
+
+    final keys = all.keys.toList()..sort();
+    DailyBalance? prev;
+
+    for (final key in keys) {
+      final cur = all[key]!;
+      if (prev != null) {
+        final expectedCustom = prev.customClosingBalances.isNotEmpty
+            ? prev.customClosingBalances
+            : prev.customOpeningBalances;
+        final mismatch = cur.aepsOpeningBalance != prev.aepsClosingBalance ||
+            cur.hasibulOpeningBalance != prev.hasibulClosingBalance ||
+            cur.runaLailaOpeningBalance != prev.runaLailaClosingBalance ||
+            !_mapsEqual(cur.customOpeningBalances, expectedCustom);
+
+        if (mismatch) {
+          debugPrint('repairBalanceChain: fixing opening of $key');
+          final fixed = cur.copyWith(
+            aepsOpeningBalance: prev.aepsClosingBalance,
+            hasibulOpeningBalance: prev.hasibulClosingBalance,
+            runaLailaOpeningBalance: prev.runaLailaClosingBalance,
+            customOpeningBalances: expectedCustom,
+          );
+          await hive.saveBalance(fixed);
+          state = {...state, key: fixed};
+          // Recompute closing balances by replaying the day's transactions
+          // (also pushes the correction to Firebase).
+          await recalculateBalance(userId, key);
+        }
+      }
+      prev = state[key] ?? all[key];
+    }
+  }
+
+  bool _mapsEqual(Map<String, double> a, Map<String, double> b) {
+    if (a.length != b.length) return false;
+    for (final e in a.entries) {
+      if (b[e.key] != e.value) return false;
+    }
+    return true;
   }
 
   Future<void> updateOpeningBalances({
