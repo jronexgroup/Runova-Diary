@@ -307,12 +307,19 @@ class BalancesNotifier extends StateNotifier<Map<String, DailyBalance>> {
     return best;
   }
 
-  /// Heals balance records whose opening balance doesn't chain from the
-  /// nearest previous record (caused by the old bug where a gap day made
-  /// ensureBalance fall back to 0 and push it to Firebase).
+  /// Heals balance records affected by the old zero-fallback bug: a day whose
+  /// opening is 0 while the previous day's closing is not.
   ///
-  /// Runs chronologically so corrections cascade forward. Safe today because
-  /// opening balances have no manual edit UI.
+  /// Deliberately surgical:
+  /// - Only the zero-bug signature (opening == 0, previous closing != 0) is
+  ///   corrected. Legitimate manual correction jumps are left untouched —
+  ///   forcing every link to chain erased those corrections and cascaded into
+  ///   negative balances.
+  /// - The correction is applied as a shift to that day and every later day
+  ///   (opening and closing alike), so each day's transaction delta and every
+  ///   manual correction is preserved.
+  /// - Transactions are never replayed here (replay diverges from stored
+  ///   history on days where transactions were edited or deleted).
   Future<void> repairBalanceChain(String userId) async {
     final hive = _ref.read(hiveServiceProvider);
     final all = <String, DailyBalance>{};
@@ -322,35 +329,99 @@ class BalancesNotifier extends StateNotifier<Map<String, DailyBalance>> {
     all.addAll(state);
 
     final keys = all.keys.toList()..sort();
-    DailyBalance? prev;
+    const eps = 0.005;
+
+    double aepsShift = 0;
+    double hasibulShift = 0;
+    double runaShift = 0;
+    final customShift = <String, double>{};
+
+    Map<String, double> shiftOpening(Map<String, double> stored) {
+      if (customShift.isEmpty) return stored;
+      final out = Map<String, double>.from(stored);
+      for (final e in customShift.entries) {
+        out[e.key] = (out[e.key] ?? 0) + e.value;
+      }
+      return out;
+    }
+
+    Map<String, double> shiftClosing(Map<String, double> stored) {
+      if (customShift.isEmpty || stored.isEmpty) return stored;
+      return {
+        for (final e in stored.entries)
+          e.key: e.value + (customShift[e.key] ?? 0),
+      };
+    }
+
+    DailyBalance? prev; // previous day, already shifted
 
     for (final key in keys) {
-      final cur = all[key]!;
+      final stored = all[key]!;
+
       if (prev != null) {
-        final expectedCustom = prev.customClosingBalances.isNotEmpty
+        // Zero-bug signature: stored opening is 0 although the previous day
+        // ended with a non-zero balance. The whole day (and every later day)
+        // is understated by the previous closing amount.
+        if (stored.aepsOpeningBalance.abs() < eps &&
+            prev.aepsClosingBalance.abs() >= eps) {
+          aepsShift = prev.aepsClosingBalance;
+        }
+        if (stored.hasibulOpeningBalance.abs() < eps &&
+            prev.hasibulClosingBalance.abs() >= eps) {
+          hasibulShift = prev.hasibulClosingBalance;
+        }
+        if (stored.runaLailaOpeningBalance.abs() < eps &&
+            prev.runaLailaClosingBalance.abs() >= eps) {
+          runaShift = prev.runaLailaClosingBalance;
+        }
+        final prevCustom = prev.customClosingBalances.isNotEmpty
             ? prev.customClosingBalances
             : prev.customOpeningBalances;
-        final mismatch = cur.aepsOpeningBalance != prev.aepsClosingBalance ||
-            cur.hasibulOpeningBalance != prev.hasibulClosingBalance ||
-            cur.runaLailaOpeningBalance != prev.runaLailaClosingBalance ||
-            !_mapsEqual(cur.customOpeningBalances, expectedCustom);
-
-        if (mismatch) {
-          debugPrint('repairBalanceChain: fixing opening of $key');
-          final fixed = cur.copyWith(
-            aepsOpeningBalance: prev.aepsClosingBalance,
-            hasibulOpeningBalance: prev.hasibulClosingBalance,
-            runaLailaOpeningBalance: prev.runaLailaClosingBalance,
-            customOpeningBalances: expectedCustom,
-          );
-          await hive.saveBalance(fixed);
-          state = {...state, key: fixed};
-          // Recompute closing balances by replaying the day's transactions
-          // (also pushes the correction to Firebase).
-          await recalculateBalance(userId, key);
+        for (final e in prevCustom.entries) {
+          final opening = stored.customOpeningBalances[e.key] ?? 0;
+          if (opening.abs() < eps && e.value.abs() >= eps) {
+            customShift[e.key] = e.value;
+          }
         }
       }
-      prev = state[key] ?? all[key];
+
+      final aepsOpen = stored.aepsOpeningBalance + aepsShift;
+      final aepsClose = stored.aepsClosingBalance + aepsShift;
+      final hasibulOpen = stored.hasibulOpeningBalance + hasibulShift;
+      final hasibulClose = stored.hasibulClosingBalance + hasibulShift;
+      final runaOpen = stored.runaLailaOpeningBalance + runaShift;
+      final runaClose = stored.runaLailaClosingBalance + runaShift;
+      final openCustom = shiftOpening(stored.customOpeningBalances);
+      final closeCustom = shiftClosing(stored.customClosingBalances);
+
+      final changed = (aepsOpen - stored.aepsOpeningBalance).abs() >= eps ||
+          (aepsClose - stored.aepsClosingBalance).abs() >= eps ||
+          (hasibulOpen - stored.hasibulOpeningBalance).abs() >= eps ||
+          (hasibulClose - stored.hasibulClosingBalance).abs() >= eps ||
+          (runaOpen - stored.runaLailaOpeningBalance).abs() >= eps ||
+          (runaClose - stored.runaLailaClosingBalance).abs() >= eps ||
+          !_mapsEqual(openCustom, stored.customOpeningBalances) ||
+          !_mapsEqual(closeCustom, stored.customClosingBalances);
+
+      if (changed) {
+        debugPrint('repairBalanceChain: shifting $key');
+        final fixed = stored.copyWith(
+          aepsOpeningBalance: aepsOpen,
+          aepsClosingBalance: aepsClose,
+          hasibulOpeningBalance: hasibulOpen,
+          hasibulClosingBalance: hasibulClose,
+          runaLailaOpeningBalance: runaOpen,
+          runaLailaClosingBalance: runaClose,
+          customOpeningBalances: openCustom,
+          customClosingBalances: closeCustom,
+        );
+        await hive.saveBalance(fixed);
+        state = {...state, key: fixed};
+        _ref.read(syncServiceProvider).pushBalance(fixed);
+        prev = fixed;
+      } else {
+        prev = stored;
+      }
     }
   }
 

@@ -7,6 +7,23 @@ PROJECT_ID = "runova-diary"
 API_KEY = "AIzaSyDKPSsRup2SgN04pfx7_Ae0PqkCR7z34ro"
 BASE_URL = f"https://firestore.googleapis.com/v1/projects/{PROJECT_ID}/databases/(default)/documents"
 
+def _fetch_all(url):
+    """GET a Firestore list endpoint, following pagination (pageSize=300)."""
+    docs = []
+    token = None
+    while True:
+        u = f"{url}&pageSize=300" if token is None else f"{url}&pageSize=300&pageToken={token}"
+        resp = requests.get(u)
+        if resp.status_code != 200:
+            print(f"Error fetching {url}: {resp.status_code} - {resp.text}")
+            break
+        data = resp.json()
+        docs.extend(data.get("documents", []))
+        token = data.get("nextPageToken")
+        if not token:
+            break
+    return docs
+
 def backup_firestore(backup_dir="backups"):
     os.makedirs(backup_dir, exist_ok=True)
     
@@ -14,23 +31,18 @@ def backup_firestore(backup_dir="backups"):
         "backup_info": {
             "project_id": PROJECT_ID,
             "created_at": datetime.now().isoformat(),
-            "version": "1.0"
+            "version": "1.1"
         },
         "users": {}
     }
     
     users_url = f"{BASE_URL}/users?key={API_KEY}"
-    resp = requests.get(users_url)
-    if resp.status_code != 200:
-        print(f"Error fetching users: {resp.status_code} - {resp.text}")
-        return None
-    
-    users_data = resp.json()
-    if "documents" not in users_data:
+    user_docs = _fetch_all(users_url)
+    if not user_docs:
         print("No users found")
         return None
     
-    for user_doc in users_data["documents"]:
+    for user_doc in user_docs:
         user_id = user_doc["name"].split("/")[-1]
         user_fields = _parse_fields(user_doc.get("fields", {}))
         
@@ -42,30 +54,22 @@ def backup_firestore(backup_dir="backups"):
         }
         
         txns_url = f"{BASE_URL}/users/{user_id}/transactions?key={API_KEY}&orderBy=createdAt%20desc"
-        txns_resp = requests.get(txns_url)
-        if txns_resp.status_code == 200:
-            txns_data = txns_resp.json()
-            if "documents" in txns_data:
-                for txn_doc in txns_data["documents"]:
-                    txn_id = txn_doc["name"].split("/")[-1]
-                    txn_fields = _parse_fields(txn_doc.get("fields", {}))
-                    backup_data["users"][user_id]["transactions"].append({
-                        "id": txn_id,
-                        **txn_fields
-                    })
+        for txn_doc in _fetch_all(txns_url):
+            txn_id = txn_doc["name"].split("/")[-1]
+            txn_fields = _parse_fields(txn_doc.get("fields", {}))
+            backup_data["users"][user_id]["transactions"].append({
+                "id": txn_id,
+                **txn_fields
+            })
         
         balances_url = f"{BASE_URL}/users/{user_id}/daily_balances?key={API_KEY}&orderBy=dateKey%20desc"
-        bal_resp = requests.get(balances_url)
-        if bal_resp.status_code == 200:
-            bal_data = bal_resp.json()
-            if "documents" in bal_data:
-                for bal_doc in bal_data["documents"]:
-                    bal_id = bal_doc["name"].split("/")[-1]
-                    bal_fields = _parse_fields(bal_doc.get("fields", {}))
-                    backup_data["users"][user_id]["daily_balances"].append({
-                        "id": bal_id,
-                        **bal_fields
-                    })
+        for bal_doc in _fetch_all(balances_url):
+            bal_id = bal_doc["name"].split("/")[-1]
+            bal_fields = _parse_fields(bal_doc.get("fields", {}))
+            backup_data["users"][user_id]["daily_balances"].append({
+                "id": bal_id,
+                **bal_fields
+            })
         
         for key in ["accounts", "commissions", "ai_settings"]:
             settings_url = f"{BASE_URL}/users/{user_id}/settings/{key}?key={API_KEY}"

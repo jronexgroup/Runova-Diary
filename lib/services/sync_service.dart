@@ -95,10 +95,12 @@ class SyncService {
           jsonEncode(aiSettings),
         );
       }
+      // Only mark pulled on a fully successful pull. If the pull failed, delta
+      // pushes stay blocked so stale/corrupt local data can never overwrite
+      // server truth.
+      _hasPulledOnce = true;
     } catch (e) {
       debugPrint('Sync from Firebase failed: $e');
-    } finally {
-      _hasPulledOnce = true;
     }
   }
 
