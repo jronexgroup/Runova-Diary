@@ -39,6 +39,18 @@ class HiveService {
     await _txBox.put(key, jsonEncode(transaction.toJson()));
   }
 
+  /// Writes many transactions in a single Hive call. Startup sync uses this
+  /// instead of thousands of sequential awaits.
+  Future<void> saveTransactionsBatch(List<Transaction> transactions) async {
+    if (transactions.isEmpty) return;
+    final entries = <String, String>{};
+    for (final transaction in transactions) {
+      entries['${transaction.userId}_${transaction.id}'] =
+          jsonEncode(transaction.toJson());
+    }
+    await _txBox.putAll(entries);
+  }
+
   Future<void> deleteTransaction(String userId, String transactionId) async {
     final key = '${userId}_$transactionId';
     await _txBox.delete(key);
@@ -86,6 +98,18 @@ class HiveService {
     await _balBox.put(key, jsonEncode(balance.toJson()));
   }
 
+  /// Batch variant used by the startup sync. These records are now a read-only
+  /// archive of history before the ledger anchor.
+  Future<void> saveBalancesBatch(List<DailyBalance> balances) async {
+    if (balances.isEmpty) return;
+    final entries = <String, String>{};
+    for (final balance in balances) {
+      entries['${balance.userId}_${balance.dateKey}'] =
+          jsonEncode(balance.toJson());
+    }
+    await _balBox.putAll(entries);
+  }
+
   DailyBalance? getBalance(String userId, String dateKey) {
     final key = '${userId}_$dateKey';
     final data = _balBox.get(key) as String?;
@@ -127,5 +151,13 @@ class HiveService {
 
   String? getAiSettingsJson(String userId) {
     return _settingsBox.get('${userId}_ai') as String?;
+  }
+
+  Future<void> saveLedgerJson(String userId, String jsonStr) async {
+    await _settingsBox.put('${userId}_ledger', jsonStr);
+  }
+
+  String? getLedgerJson(String userId) {
+    return _settingsBox.get('${userId}_ledger') as String?;
   }
 }

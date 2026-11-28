@@ -2,16 +2,16 @@ import 'package:flutter/material.dart';
 
 class BalanceCard extends StatelessWidget {
   final String label;
-  final double opening;
-  final double closing;
+  final double balance;
+  final double change;
   final IconData icon;
   final Color color;
 
   const BalanceCard({
     super.key,
     required this.label,
-    required this.opening,
-    required this.closing,
+    required this.balance,
+    this.change = 0,
     required this.icon,
     required this.color,
   });
@@ -19,6 +19,13 @@ class BalanceCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final hasChange = change.abs() >= 0.005;
+    final changeColor = change > 0
+        ? Colors.green
+        : change < 0
+            ? Colors.red
+            : theme.colorScheme.onSurfaceVariant;
+
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -33,7 +40,7 @@ class BalanceCard extends StatelessWidget {
                   Text(label, style: theme.textTheme.bodyMedium),
                   const SizedBox(height: 4),
                   Text(
-                    '₹${closing.toStringAsFixed(2)}',
+                    '₹${balance.toStringAsFixed(2)}',
                     style: theme.textTheme.titleMedium?.copyWith(
                       fontWeight: FontWeight.bold,
                     ),
@@ -44,10 +51,15 @@ class BalanceCard extends StatelessWidget {
             Column(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                Text('Open', style: theme.textTheme.bodySmall),
+                Text('Today', style: theme.textTheme.bodySmall),
                 Text(
-                  '₹${opening.toStringAsFixed(2)}',
-                  style: theme.textTheme.bodySmall,
+                  hasChange
+                      ? '${change > 0 ? '+' : '-'}₹${change.abs().toStringAsFixed(2)}'
+                      : '—',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: changeColor,
+                    fontWeight: FontWeight.w600,
+                  ),
                 ),
               ],
             ),

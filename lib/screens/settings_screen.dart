@@ -106,7 +106,19 @@ class _SettingsScreenState extends ConsumerState<SettingsScreen> {
                   leading: const Icon(Icons.sync),
                   title: const Text('Sync Now'),
                   onTap: () async {
-                    await ref.read(syncServiceProvider).syncToFirebase(full: true);
+                    final user = ref.read(authProvider);
+                    final sync = ref.read(syncServiceProvider);
+                    // Pull first so a manual push can never overwrite newer
+                    // cloud data (including the ledger baseline) with stale
+                    // local state.
+                    await sync.syncFromFirebase();
+                    if (user != null) {
+                      ref.read(transactionsProvider.notifier).loadTransactions(user.id);
+                      ref.read(balancesProvider.notifier).loadBalances(user.id);
+                      ref.read(ledgerProvider.notifier).load(user.id);
+                      await ref.read(ledgerProvider.notifier).ensureBaseline(user.id);
+                    }
+                    await sync.syncToFirebase(full: true);
                     if (!context.mounted) return;
                     ScaffoldMessenger.of(context).showSnackBar(
                       const SnackBar(content: Text('Sync completed')),

@@ -923,7 +923,9 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final allTransactions = ref.watch(transactionsProvider);
-    final balances = ref.watch(balancesProvider);
+    // Kept watched so archived history updates after a pull.
+    ref.watch(balancesProvider);
+    final ledger = ref.watch(ledgerProvider);
     final accounts = ref.watch(accountsProvider);
 
     final filtered = _filtered(allTransactions);
@@ -937,7 +939,17 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
 
     final b = _dateBounds;
     final dateKey = b.end?.dateKey ?? DateTime.now().dateKey;
-    final dayBalance = balances[dateKey];
+
+    // Dates after the ledger anchor are derived from transactions. Older dates
+    // use the read-only archive so historical numbers never change.
+    final afterAnchor = ledger.isReady && dateKey.compareTo(ledger.anchorDate) > 0;
+    final derived = afterAnchor
+        ? ledger.balancesAsOf(allTransactions, dateKey)
+        : const <String, double>{};
+    double balanceOf(String accountId) {
+      if (afterAnchor) return derived[accountId] ?? 0;
+      return ref.read(balancesProvider.notifier).balanceAsOf(dateKey)?.getBalance(accountId) ?? 0;
+    }
 
     return Scaffold(
       appBar: AppBar(
@@ -1070,10 +1082,10 @@ class _ReportsScreenState extends ConsumerState<ReportsScreen> {
               child: Column(
                 children: [
                   _reportRow('AEPS Balance',
-                      '₹${(dayBalance?.aepsClosingBalance ?? 0).toStringAsFixed(2)}'),
+                      '₹${balanceOf('aeps').toStringAsFixed(2)}'),
                   const Divider(),
                   ...accounts.map((acc) {
-                    final bal = dayBalance?.getBalance(acc.id) ?? 0;
+                    final bal = balanceOf(acc.id);
                     return Column(
                       children: [
                         _reportRow(

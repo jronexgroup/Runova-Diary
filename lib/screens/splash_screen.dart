@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:receive_sharing_intent/receive_sharing_intent.dart';
+import '../models/user.dart';
 import '../providers/providers.dart';
 
 class SplashScreen extends ConsumerStatefulWidget {
@@ -15,6 +18,7 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
     with SingleTickerProviderStateMixin {
   late AnimationController _controller;
   late Animation<double> _fadeAnim;
+  Timer? _startupTimer;
 
   @override
   void initState() {
@@ -27,30 +31,54 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
       CurvedAnimation(parent: _controller, curve: Curves.easeIn),
     );
     _controller.forward();
-    _initApp();
+    _startupTimer = Timer(const Duration(seconds: 2), _initApp);
   }
 
   Future<void> _initApp() async {
-    await Future.delayed(const Duration(seconds: 2));
-
     if (!mounted) return;
 
-    final user = ref.read(authServiceProvider).getCurrentUser();
+    AppUser? user;
+    try {
+      user = ref.read(authServiceProvider).getCurrentUser();
+    } catch (_) {
+      user = null;
+    }
     if (user != null) {
+      final userId = user.id;
       ref.read(authProvider.notifier).setUser(user);
-      // Pull from Firebase BEFORE loading local data so today's balance is
-      // never created from stale/empty data (safety timeout: stay offline).
+
+      // Pull from Firebase BEFORE loading local data so the ledger baseline
+      // and transactions are the freshest possible (safety timeout: stay
+      // offline if the network is slow).
+      final pull = ref.read(syncServiceProvider).syncFromFirebase();
+      var pullFinished = false;
       try {
-        await ref
-            .read(syncServiceProvider)
-            .syncFromFirebase()
-            .timeout(const Duration(seconds: 15));
+        await pull.timeout(const Duration(seconds: 15));
+        pullFinished = true;
       } catch (_) {}
-      ref.read(transactionsProvider.notifier).loadTransactions(user.id);
-      ref.read(balancesProvider.notifier).loadBalances(user.id);
-      await ref.read(accountsProvider.notifier).load(user.id);
-      ref.read(commissionConfigsProvider.notifier).load(user.id);
-      ref.read(aiSettingsProvider.notifier).load(user.id);
+
+      final transactions = ref.read(transactionsProvider.notifier);
+      final balances = ref.read(balancesProvider.notifier);
+      final ledger = ref.read(ledgerProvider.notifier);
+
+      transactions.loadTransactions(userId);
+      balances.loadBalances(userId);
+      ledger.load(userId);
+      await ledger.ensureBaseline(userId);
+      await ref.read(accountsProvider.notifier).load(userId);
+      ref.read(commissionConfigsProvider.notifier).load(userId);
+      ref.read(aiSettingsProvider.notifier).load(userId);
+
+      // The timeout does not cancel the pull. If it is still running, refresh
+      // the providers once it lands so the dashboard catches up.
+      if (!pullFinished) {
+        unawaited(pull.then((_) async {
+          transactions.loadTransactions(userId);
+          balances.loadBalances(userId);
+          ledger.load(userId);
+          await ledger.ensureBaseline(userId);
+        }));
+      }
     }
 
     if (!mounted) return;
@@ -70,6 +98,7 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
 
   @override
   void dispose() {
+    _startupTimer?.cancel();
     _controller.dispose();
     super.dispose();
   }

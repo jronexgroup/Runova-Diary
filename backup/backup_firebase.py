@@ -71,13 +71,14 @@ def backup_firestore(backup_dir="backups"):
                 **bal_fields
             })
         
-        for key in ["accounts", "commissions", "ai_settings"]:
-            settings_url = f"{BASE_URL}/users/{user_id}/settings/{key}?key={API_KEY}"
-            settings_resp = requests.get(settings_url)
-            if settings_resp.status_code == 200:
-                settings_doc = settings_resp.json()
-                if "fields" in settings_doc:
-                    backup_data["users"][user_id]["settings"][key] = _parse_fields(settings_doc["fields"])
+        # Back up every settings document (accounts, commissions, ai_settings,
+        # ledger, and anything added later) instead of a hardcoded list.
+        settings_url = f"{BASE_URL}/users/{user_id}/settings?key={API_KEY}"
+        for settings_doc in _fetch_all(settings_url):
+            key = settings_doc["name"].split("/")[-1]
+            backup_data["users"][user_id]["settings"][key] = _parse_fields(
+                settings_doc.get("fields", {})
+            )
     
     timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     filename = f"backup_{timestamp}.json"

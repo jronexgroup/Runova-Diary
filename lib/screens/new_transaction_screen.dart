@@ -6,7 +6,6 @@ import '../models/transaction.dart';
 import '../providers/providers.dart';
 import '../services/ai_service.dart';
 import '../utils/constants.dart';
-import '../utils/date_utils.dart';
 import '../widgets/ai_roadmap_dialog.dart';
 
 class NewTransactionScreen extends ConsumerStatefulWidget {
@@ -314,8 +313,7 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     setState(() => _loading = true);
 
     final amount = double.parse(_amountController.text.trim());
-    final todayKey = DateTime.now().dateKey;
-    final todayBalance = ref.read(balancesProvider)[todayKey];
+    final currentBalances = ref.read(currentBalancesProvider);
 
     double newBalance;
     final distributorComm = widget.type == TransactionType.aeps
@@ -323,13 +321,13 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
             ranges: ref.read(commissionConfigsProvider.notifier).getDistributorRanges())
         : 0.0;
     if (widget.type == TransactionType.aeps) {
-      final currentBal = todayBalance?.getBalance(_selectedAccountId ?? '') ?? 0;
+      final currentBal = currentBalances[_selectedAccountId ?? ''] ?? 0;
       newBalance = currentBal + amount + distributorComm;
     } else if (widget.type == TransactionType.cashIn || widget.type == TransactionType.aepsCashIn) {
-      final currentBal = todayBalance?.getBalance(_selectedAccountId ?? '') ?? 0;
+      final currentBal = currentBalances[_selectedAccountId ?? ''] ?? 0;
       newBalance = currentBal + amount;
     } else {
-      final currentBal = todayBalance?.getBalance(_selectedAccountId ?? '') ?? 0;
+      final currentBal = currentBalances[_selectedAccountId ?? ''] ?? 0;
       if (currentBal < amount) {
         if (!mounted) return;
         setState(() => _loading = false);
@@ -406,22 +404,21 @@ class _NewTransactionScreenState extends ConsumerState<NewTransactionScreen> {
     final amount = double.tryParse(_amountController.text);
     if (amount == null || amount <= 0) return null;
 
-    final todayKey = DateTime.now().dateKey;
-    final todayBalance = ref.read(balancesProvider)[todayKey];
+    final currentBalances = ref.read(currentBalancesProvider);
 
     if (widget.type == TransactionType.aeps) {
       if (_selectedAccountId == null) return null;
       final distributorComm = ref.read(commissionServiceProvider).getDistributorCommission(amount,
           ranges: ref.read(commissionConfigsProvider.notifier).getDistributorRanges());
-      final currentBal = todayBalance?.getBalance(_selectedAccountId!) ?? 0;
+      final currentBal = currentBalances[_selectedAccountId!] ?? 0;
       return currentBal + amount + distributorComm;
     } else if (widget.type == TransactionType.cashIn || widget.type == TransactionType.aepsCashIn) {
       if (_selectedAccountId == null) return null;
-      final currentBal = todayBalance?.getBalance(_selectedAccountId!) ?? 0;
+      final currentBal = currentBalances[_selectedAccountId!] ?? 0;
       return currentBal + amount;
     } else {
       if (_selectedAccountId == null) return null;
-      final currentBal = todayBalance?.getBalance(_selectedAccountId!) ?? 0;
+      final currentBal = currentBalances[_selectedAccountId!] ?? 0;
       return currentBal - amount;
     }
   }

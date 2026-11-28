@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import '../models/account_ledger.dart';
 import '../models/bank_account.dart';
 import '../models/ai_settings.dart';
 import '../models/commission_config.dart';
@@ -56,16 +57,7 @@ class AuthNotifier extends StateNotifier<AppUser?> {
     );
     state = user;
     if (state != null) {
-      final sync = _ref.read(syncServiceProvider);
-      // Pull BEFORE loading local data (safety timeout: stay offline).
-      try {
-        await sync.syncFromFirebase().timeout(const Duration(seconds: 15));
-      } catch (_) {}
-      _ref.read(transactionsProvider.notifier).loadTransactions(state!.id);
-      _ref.read(balancesProvider.notifier).loadBalances(state!.id);
-      await       _ref.read(accountsProvider.notifier).load(state!.id);
-      _ref.read(commissionConfigsProvider.notifier).load(state!.id);
-      _ref.read(aiSettingsProvider.notifier).load(state!.id);
+      await _loadUserData(state!.id);
     }
   }
 
@@ -79,18 +71,25 @@ class AuthNotifier extends StateNotifier<AppUser?> {
     );
     state = user;
     if (user != null) {
-      final sync = _ref.read(syncServiceProvider);
-      // Pull BEFORE loading local data (safety timeout: stay offline).
-      try {
-        await sync.syncFromFirebase().timeout(const Duration(seconds: 15));
-      } catch (_) {}
-      _ref.read(transactionsProvider.notifier).loadTransactions(user.id);
-      _ref.read(balancesProvider.notifier).loadBalances(user.id);
-      await       _ref.read(accountsProvider.notifier).load(user.id);
-      _ref.read(commissionConfigsProvider.notifier).load(user.id);
-      _ref.read(aiSettingsProvider.notifier).load(user.id);
+      await _loadUserData(user.id);
     }
     return user != null;
+  }
+
+  /// Pulls cloud truth, then loads every provider from local storage.
+  Future<void> _loadUserData(String userId) async {
+    final sync = _ref.read(syncServiceProvider);
+    // Pull BEFORE loading local data (safety timeout: stay offline).
+    try {
+      await sync.syncFromFirebase().timeout(const Duration(seconds: 15));
+    } catch (_) {}
+    _ref.read(transactionsProvider.notifier).loadTransactions(userId);
+    _ref.read(balancesProvider.notifier).loadBalances(userId);
+    _ref.read(ledgerProvider.notifier).load(userId);
+    await _ref.read(ledgerProvider.notifier).ensureBaseline(userId);
+    await _ref.read(accountsProvider.notifier).load(userId);
+    _ref.read(commissionConfigsProvider.notifier).load(userId);
+    _ref.read(aiSettingsProvider.notifier).load(userId);
   }
 
   Future<void> logout() async {
@@ -167,7 +166,7 @@ class TransactionsNotifier extends StateNotifier<List<Transaction>> {
     await hive.saveTransaction(txn);
     state = [...state, txn];
     _ref.read(syncServiceProvider).pushTransaction(txn);
-    await _ref.read(balancesProvider.notifier).recalculateBalance(userId, txn.createdAt.dateKey);
+    await _ref.read(ledgerProvider.notifier).applyChanges(userId, added: [txn]);
   }
 
   Future<void> updateTransaction(Transaction oldTxn, Transaction newTxn) async {
@@ -176,18 +175,20 @@ class TransactionsNotifier extends StateNotifier<List<Transaction>> {
     await hive.saveTransaction(newTxn);
     state = state.map((t) => t.id == oldTxn.id ? newTxn : t).toList();
     _ref.read(syncServiceProvider).pushTransaction(newTxn);
-    if (oldTxn.createdAt.dateKey != newTxn.createdAt.dateKey) {
-      await _ref.read(balancesProvider.notifier).recalculateDayBalances(oldTxn.userId, oldTxn.createdAt.dateKey);
-    }
-    await _ref.read(balancesProvider.notifier).recalculateDayBalances(newTxn.userId, newTxn.createdAt.dateKey);
+    await _ref
+        .read(ledgerProvider.notifier)
+        .applyChanges(newTxn.userId, removed: [oldTxn], added: [newTxn]);
   }
 
   Future<void> deleteTransaction(String userId, String txnId, String dateKey) async {
     final hive = _ref.read(hiveServiceProvider);
+    final removed = state.where((t) => t.id == txnId).toList();
     await hive.deleteTransaction(userId, txnId);
     state = state.where((t) => t.id != txnId).toList();
     _ref.read(syncServiceProvider).pushDeleteTransaction(userId, txnId);
-    await _ref.read(balancesProvider.notifier).recalculateDayBalances(userId, dateKey);
+    await _ref
+        .read(ledgerProvider.notifier)
+        .applyChanges(userId, removed: removed);
   }
 
   Future<int> deleteTransactionsForDate(String userId, String dateKey) async {
@@ -199,7 +200,9 @@ class TransactionsNotifier extends StateNotifier<List<Transaction>> {
     for (final txn in toDelete) {
       await sync.pushDeleteTransaction(userId, txn.id);
     }
-    await _ref.read(balancesProvider.notifier).recalculateDayBalances(userId, dateKey);
+    await _ref
+        .read(ledgerProvider.notifier)
+        .applyChanges(userId, removed: toDelete);
     return count;
   }
 
@@ -235,6 +238,10 @@ class TransactionsNotifier extends StateNotifier<List<Transaction>> {
   }
 }
 
+/// Read-only archive of daily balances from before the ledger anchor.
+///
+/// The app no longer writes these records. They exist only so reports for
+/// historical dates keep showing exactly what was recorded at the time.
 final balancesProvider = StateNotifierProvider<BalancesNotifier, Map<String, DailyBalance>>((ref) {
   return BalancesNotifier(ref);
 });
@@ -248,148 +255,134 @@ class BalancesNotifier extends StateNotifier<Map<String, DailyBalance>> {
 
   void loadBalances(String userId) {
     final hive = _ref.read(hiveServiceProvider);
-    final all = hive.getAllBalances(userId);
     final map = <String, DailyBalance>{};
-    for (final b in all) {
+    for (final b in hive.getAllBalances(userId)) {
       map[b.dateKey] = b;
     }
     state = map;
   }
 
-  Future<DailyBalance> ensureBalance(String userId, String dateKey,
-      {double aepsOpening = 0, double hasibulOpening = 0, double runaLailaOpening = 0}) async {
-    final hive = _ref.read(hiveServiceProvider);
-    final existing = state[dateKey] ?? hive.getBalance(userId, dateKey);
-    if (existing != null) return existing;
-
-    // The app may have been skipped for one or more days, so yesterday's record
-    // can be missing. Look back to the nearest existing record and chain from
-    // its closing balances instead of falling back to 0.
-    final previous = _findLatestBalanceBefore(userId, dateKey);
-    final previousCustom = previous != null
-        ? (previous.customClosingBalances.isNotEmpty
-            ? previous.customClosingBalances
-            : previous.customOpeningBalances)
-        : <String, double>{};
-
-    final balance = DailyBalance.create(
-      dateKey: dateKey,
-      userId: userId,
-      aepsOpeningBalance: previous?.aepsClosingBalance ?? aepsOpening,
-      hasibulOpeningBalance: previous?.hasibulClosingBalance ?? hasibulOpening,
-      runaLailaOpeningBalance: previous?.runaLailaClosingBalance ?? runaLailaOpening,
-      customOpening: previousCustom,
-    );
-    await hive.saveBalance(balance);
-    _ref.read(syncServiceProvider).pushBalance(balance);
-    state = {...state, dateKey: balance};
-    return balance;
-  }
-
-  /// Latest balance record strictly before [dateKey], or null if none exists.
-  DailyBalance? _findLatestBalanceBefore(String userId, String dateKey) {
-    final hive = _ref.read(hiveServiceProvider);
-    final candidates = <String, DailyBalance>{};
-    for (final b in hive.getAllBalances(userId)) {
-      candidates[b.dateKey] = b;
-    }
-    candidates.addAll(state);
+  /// Latest archived record on or before [dateKey] (handles skipped days).
+  DailyBalance? balanceAsOf(String dateKey) {
     DailyBalance? best;
-    for (final b in candidates.values) {
-      if (b.dateKey.compareTo(dateKey) < 0 &&
+    for (final b in state.values) {
+      if (b.dateKey.compareTo(dateKey) <= 0 &&
           (best == null || b.dateKey.compareTo(best.dateKey) > 0)) {
         best = b;
       }
     }
     return best;
   }
+}
 
-  Future<void> updateOpeningBalances({
-    required String userId,
-    required String dateKey,
-    double? aepsOpening,
-    double? hasibulOpening,
-    double? runaLailaOpening,
+/// The ledger baseline. Every balance is derived from this + transactions.
+final ledgerProvider = StateNotifierProvider<LedgerNotifier, AccountLedger>((ref) {
+  return LedgerNotifier(ref);
+});
+
+class LedgerNotifier extends StateNotifier<AccountLedger> {
+  final Ref _ref;
+
+  LedgerNotifier(this._ref) : super(AccountLedger.empty);
+
+  void load(String userId) {
+    final json = _ref.read(hiveServiceProvider).getLedgerJson(userId);
+    if (json == null) {
+      state = AccountLedger.empty;
+      return;
+    }
+    try {
+      state = AccountLedger.fromJson(jsonDecode(json) as Map<String, dynamic>);
+    } catch (_) {
+      state = AccountLedger.empty;
+    }
+  }
+
+  Future<void> save(String userId, AccountLedger ledger) async {
+    state = ledger;
+    await _ref
+        .read(hiveServiceProvider)
+        .saveLedgerJson(userId, jsonEncode(ledger.toJson()));
+    await _ref.read(syncServiceProvider).pushLedger(userId, ledger);
+  }
+
+  /// Keeps the baseline correct when a transaction dated on or before the
+  /// anchor is added, edited or deleted.
+  ///
+  /// Transactions after the anchor are replayed automatically, so they need no
+  /// adjustment. For older ones we shift the baseline by the same delta — the
+  /// historical record itself is never rewritten.
+  Future<void> applyChanges(
+    String userId, {
+    Iterable<Transaction> removed = const [],
+    Iterable<Transaction> added = const [],
   }) async {
-    final hive = _ref.read(hiveServiceProvider);
-    final balance = state[dateKey];
-    if (balance == null) return;
+    if (!state.isReady) return;
+    final balances = Map<String, double>.from(state.anchorBalances);
+    var changed = false;
 
-    final updated = balance.copyWith(
-      aepsOpeningBalance: aepsOpening ?? balance.aepsOpeningBalance,
-      hasibulOpeningBalance: hasibulOpening ?? balance.hasibulOpeningBalance,
-      runaLailaOpeningBalance: runaLailaOpening ?? balance.runaLailaOpeningBalance,
+    void apply(Transaction txn, double sign) {
+      if (txn.createdAt.dateKey.compareTo(state.anchorDate) > 0) return;
+      AccountLedger.deltasOf(txn).forEach((accountId, delta) {
+        balances[accountId] = (balances[accountId] ?? 0) + sign * delta;
+        changed = true;
+      });
+    }
+
+    for (final txn in removed) {
+      apply(txn, -1);
+    }
+    for (final txn in added) {
+      apply(txn, 1);
+    }
+    if (!changed) return;
+
+    await save(
+      userId,
+      AccountLedger(anchorDate: state.anchorDate, anchorBalances: balances),
     );
-    await hive.saveBalance(updated);
-    _ref.read(syncServiceProvider).pushBalance(updated);
-    state = {...state, dateKey: updated};
   }
 
-  Future<void> recalculateBalance(String userId, String dateKey) async {
-    final hive = _ref.read(hiveServiceProvider);
-    final existing = state[dateKey];
-    final balance = existing ?? await ensureBalance(userId, dateKey);
+  /// Creates a baseline from the newest archived day before today when no
+  /// cloud ledger exists (first run after upgrading).
+  ///
+  /// Today's archive is deliberately ignored: it is the record the old bug
+  /// used to corrupt with a zero opening balance.
+  Future<void> ensureBaseline(String userId) async {
+    if (state.isReady) return;
+    final all = _ref.read(hiveServiceProvider).getAllBalances(userId);
+    if (all.isEmpty) return;
 
-    final transactions = _ref.read(transactionsProvider);
-    final dayTxns = transactions.where((t) => t.createdAt.dateKey == dateKey).toList()
-      ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
-
-    double aepsClosing = balance.aepsOpeningBalance;
-    double hasibulClosing = balance.hasibulOpeningBalance;
-    double runaLailaClosing = balance.runaLailaOpeningBalance;
-
-    final customBal = Map<String, double>.from(balance.customOpeningBalances);
-
-    String resolveAccountId(Transaction txn) {
-      return txn.account ?? txn.phonePeAccount?.name ?? '';
-    }
-
-    void adjustBalance(String acctId, double amount) {
-      switch (acctId) {
-        case 'aeps':
-          aepsClosing += amount;
-        case 'hasibul':
-          hasibulClosing += amount;
-        case 'runaLaila':
-          runaLailaClosing += amount;
-        default:
-          customBal[acctId] = (customBal[acctId] ?? 0) + amount;
+    final today = DateTime.now().dateKey;
+    DailyBalance? anchor;
+    for (final b in all) {
+      if (b.dateKey.compareTo(today) >= 0) continue;
+      final current = anchor;
+      if (current == null || b.dateKey.compareTo(current.dateKey) > 0) {
+        anchor = b;
       }
     }
+    anchor ??= all.first;
 
-    for (final txn in dayTxns) {
-      switch (txn.type) {
-        case TransactionType.aeps:
-          adjustBalance(resolveAccountId(txn), txn.amount + txn.distributorCommission);
-        case TransactionType.cashIn:
-          adjustBalance(resolveAccountId(txn), txn.amount);
-        case TransactionType.aepsCashIn:
-          adjustBalance(resolveAccountId(txn), txn.amount);
-        case TransactionType.cashOut:
-          adjustBalance(resolveAccountId(txn), -txn.amount);
-        case TransactionType.balanceAdjustment:
-          adjustBalance(txn.account ?? '', txn.amount);
-        case TransactionType.selfTransfer:
-          adjustBalance(txn.fromAccount ?? '', -(txn.amount + txn.commission));
-          adjustBalance(txn.toAccount ?? '', txn.amount);
-      }
-    }
-
-    final updated = balance.copyWith(
-      aepsClosingBalance: aepsClosing,
-      hasibulClosingBalance: hasibulClosing,
-      runaLailaClosingBalance: runaLailaClosing,
-      customClosingBalances: customBal,
+    final balances = <String, double>{
+      'aeps': anchor.aepsClosingBalance,
+      'hasibul': anchor.hasibulClosingBalance,
+      'runaLaila': anchor.runaLailaClosingBalance,
+      ...anchor.customClosingBalances,
+    };
+    await save(
+      userId,
+      AccountLedger(anchorDate: anchor.dateKey, anchorBalances: balances),
     );
-    await hive.saveBalance(updated);
-    _ref.read(syncServiceProvider).pushBalance(updated);
-    state = {...state, dateKey: updated};
-  }
-
-  Future<void> recalculateDayBalances(String userId, String dateKey) async {
-    await recalculateBalance(userId, dateKey);
   }
 }
+
+/// Current balance of every account, derived from ledger + transactions.
+final currentBalancesProvider = Provider<Map<String, double>>((ref) {
+  final ledger = ref.watch(ledgerProvider);
+  final transactions = ref.watch(transactionsProvider);
+  return ledger.currentBalances(transactions);
+});
 
 final accountsProvider = StateNotifierProvider<AccountsNotifier, List<BankAccount>>((ref) {
   return AccountsNotifier(ref);

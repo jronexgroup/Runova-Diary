@@ -2,8 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:flutter/foundation.dart';
+import '../models/account_ledger.dart';
 import '../models/bank_account.dart';
-import '../models/daily_balance.dart';
 import '../models/transaction.dart';
 import 'hive_service.dart';
 import 'firebase_service.dart';
@@ -22,13 +22,11 @@ class SyncService {
   final FirebaseService _firebaseService;
   StreamSubscription? _connectivitySubscription;
 
-  /// Unpushed local changes, keyed by transaction id / balance dateKey.
+  /// Unpushed local changes, keyed by transaction id.
   final Map<String, Transaction> _dirtyTransactions = {};
-  final Map<String, DailyBalance> _dirtyBalances = {};
 
   /// Offline deletions waiting to be replayed on Firebase.
   final Set<String> _pendingTxnDeletes = {};
-  final Set<String> _pendingBalanceDeletes = {};
 
   bool _dirtyAccounts = false;
   bool _dirtyCommissionConfigs = false;
@@ -62,17 +60,26 @@ class SyncService {
     if (user == null) return;
 
     try {
-      final fbTransactions = await _firebaseService.getTransactions(user.id);
-      for (final txn in fbTransactions) {
-        await _hiveService.saveTransaction(txn);
-      }
+      // Fetch everything in parallel. The old sequential version made startup
+      // wait for 6 round trips before the first Hive write.
+      final transactionsFuture = _firebaseService.getTransactions(user.id);
+      final balancesFuture = _firebaseService.getAllBalances(user.id);
+      final accountsFuture = pullAccounts(user.id);
+      final configsFuture = pullCommissionConfigs(user.id);
+      final aiSettingsFuture = pullAiSettings(user.id);
+      final ledgerFuture = pullLedger(user.id);
 
-      final fbBalances = await _firebaseService.getAllBalances(user.id);
-      for (final bal in fbBalances) {
-        await _hiveService.saveBalance(bal);
-      }
+      final fbTransactions = await transactionsFuture;
+      final fbBalances = await balancesFuture;
+      final accounts = await accountsFuture;
+      final configs = await configsFuture;
+      final aiSettings = await aiSettingsFuture;
+      final ledger = await ledgerFuture;
 
-      final accounts = await pullAccounts(user.id);
+      // One batch write instead of thousands of sequential awaits.
+      await _hiveService.saveTransactionsBatch(fbTransactions);
+      await _hiveService.saveBalancesBatch(fbBalances);
+
       if (accounts.isNotEmpty) {
         await _hiveService.saveAccountsJson(
           user.id,
@@ -80,7 +87,6 @@ class SyncService {
         );
       }
 
-      final configs = await pullCommissionConfigs(user.id);
       if (configs.isNotEmpty) {
         await _hiveService.saveCommissionConfigsJson(
           user.id,
@@ -88,13 +94,20 @@ class SyncService {
         );
       }
 
-      final aiSettings = await pullAiSettings(user.id);
       if (aiSettings.isNotEmpty) {
         await _hiveService.saveAiSettingsJson(
           user.id,
           jsonEncode(aiSettings),
         );
       }
+
+      if (ledger != null && ledger.isReady) {
+        await _hiveService.saveLedgerJson(
+          user.id,
+          jsonEncode(ledger.toJson()),
+        );
+      }
+
       // Only mark pulled on a fully successful pull. If the pull failed, delta
       // pushes stay blocked so stale/corrupt local data can never overwrite
       // server truth.
@@ -139,11 +152,6 @@ class SyncService {
         await _firebaseService.saveTransaction(txn);
       }
 
-      final balances = _hiveService.getAllBalances(userId);
-      for (final bal in balances) {
-        await _firebaseService.saveBalance(bal);
-      }
-
       final accountsJson = _hiveService.getAccountsJson(userId);
       if (accountsJson != null) {
         final accounts = (jsonDecode(accountsJson) as List)
@@ -162,11 +170,18 @@ class SyncService {
         await pushAiSettings(userId, jsonDecode(aiJson) as Map<String, dynamic>);
       }
 
+      final ledgerJson = _hiveService.getLedgerJson(userId);
+      if (ledgerJson != null) {
+        await _firebaseService.saveSettings(
+          userId,
+          'ledger',
+          jsonDecode(ledgerJson) as Map<String, dynamic>,
+        );
+      }
+
       _needsBaselinePush = false;
       _dirtyTransactions.clear();
-      _dirtyBalances.clear();
       _pendingTxnDeletes.clear();
-      _pendingBalanceDeletes.clear();
       _dirtyAccounts = false;
       _dirtyCommissionConfigs = false;
       _dirtyAiSettings = false;
@@ -178,9 +193,7 @@ class SyncService {
   /// Pushes only the changes recorded since the last successful push.
   Future<void> _flushDirty(String userId) async {
     final hasDirty = _dirtyTransactions.isNotEmpty ||
-        _dirtyBalances.isNotEmpty ||
         _pendingTxnDeletes.isNotEmpty ||
-        _pendingBalanceDeletes.isNotEmpty ||
         _dirtyAccounts ||
         _dirtyCommissionConfigs ||
         _dirtyAiSettings;
@@ -188,9 +201,7 @@ class SyncService {
 
     debugPrint(
       'Delta sync: ${_dirtyTransactions.length} transactions, '
-      '${_dirtyBalances.length} balances, '
       '${_pendingTxnDeletes.length} txn deletes, '
-      '${_pendingBalanceDeletes.length} balance deletes, '
       'accounts=$_dirtyAccounts commissions=$_dirtyCommissionConfigs ai=$_dirtyAiSettings',
     );
 
@@ -198,16 +209,8 @@ class SyncService {
       await _pushTransactionNow(txn);
     }
 
-    for (final balance in List.of(_dirtyBalances.values)) {
-      await _pushBalanceNow(balance);
-    }
-
     for (final txnId in Set.of(_pendingTxnDeletes)) {
       await pushDeleteTransaction(userId, txnId);
-    }
-
-    for (final dateKey in Set.of(_pendingBalanceDeletes)) {
-      await pushDeleteBalance(userId, dateKey);
     }
 
     if (_dirtyAccounts) {
@@ -260,28 +263,32 @@ class SyncService {
     }
   }
 
-  Future<void> pushBalance(DailyBalance balance) async {
-    _dirtyBalances[balance.dateKey] = balance;
-    await _pushBalanceNow(balance);
-  }
+  /// Whether a full pull has completed this session. The ledger only pushes
+  /// its baseline after this is true, so a stale device cannot overwrite it.
+  bool get hasPulledOnce => _hasPulledOnce;
 
-  Future<void> _pushBalanceNow(DailyBalance balance) async {
+  /// Pushes the ledger baseline (only after a successful pull this session).
+  Future<void> pushLedger(String userId, AccountLedger ledger) async {
+    if (!_hasPulledOnce) {
+      debugPrint('Ledger push skipped: no pull completed yet this session');
+      return;
+    }
     try {
-      await _firebaseService.saveBalance(balance);
-      _dirtyBalances.remove(balance.dateKey);
+      await _firebaseService.saveSettings(userId, 'ledger', ledger.toJson());
     } catch (e) {
-      debugPrint('Push balance failed: $e');
+      debugPrint('Push ledger failed: $e');
     }
   }
 
-  Future<void> pushDeleteBalance(String userId, String dateKey) async {
-    _dirtyBalances.remove(dateKey);
+  Future<AccountLedger?> pullLedger(String userId) async {
     try {
-      await _firebaseService.deleteBalance(userId, dateKey);
-      _pendingBalanceDeletes.remove(dateKey);
+      final data = await _firebaseService.getSettings(userId, 'ledger');
+      if (data == null || data.isEmpty) return null;
+      final ledger = AccountLedger.fromJson(data);
+      return ledger.isReady ? ledger : null;
     } catch (e) {
-      _pendingBalanceDeletes.add(dateKey);
-      debugPrint('Push delete balance failed: $e');
+      debugPrint('Pull ledger failed: $e');
+      return null;
     }
   }
 

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../providers/providers.dart';
+import '../models/account_ledger.dart';
 import '../utils/constants.dart';
 import '../utils/date_utils.dart';
 import '../widgets/summary_card.dart';
@@ -28,15 +29,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
 
     ref.read(transactionsProvider.notifier).loadTransactions(user.id);
     ref.read(balancesProvider.notifier).loadBalances(user.id);
+    ref.read(ledgerProvider.notifier).load(user.id);
+    await ref.read(ledgerProvider.notifier).ensureBaseline(user.id);
     ref.read(commissionConfigsProvider.notifier).load(user.id);
     await ref.read(accountsProvider.notifier).load(user.id);
-    await _ensureTodayBalance(user.id);
-  }
-
-  Future<void> _ensureTodayBalance(String userId) async {
-    final todayKey = DateTime.now().dateKey;
-    await ref.read(balancesProvider.notifier).ensureBalance(userId, todayKey);
-    await ref.read(balancesProvider.notifier).recalculateBalance(userId, todayKey);
   }
 
   @override
@@ -44,12 +40,22 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
     final theme = Theme.of(context);
     final user = ref.watch(authProvider);
     final transactions = ref.watch(transactionsProvider);
-    final balances = ref.watch(balancesProvider);
+    final balances = ref.watch(currentBalancesProvider);
+    final ledger = ref.watch(ledgerProvider);
     final accounts = ref.watch(accountsProvider);
 
     final todayKey = DateTime.now().dateKey;
-    final todayBalance = balances[todayKey];
     final todayTxns = transactions.where((t) => t.createdAt.isToday).toList();
+
+    // Today's movement per account (only for days after the ledger anchor).
+    final todayDeltas = <String, double>{};
+    if (ledger.isReady && todayKey.compareTo(ledger.anchorDate) > 0) {
+      for (final txn in todayTxns) {
+        AccountLedger.deltasOf(txn).forEach((accountId, delta) {
+          todayDeltas[accountId] = (todayDeltas[accountId] ?? 0) + delta;
+        });
+      }
+    }
 
     final aepsTxns = todayTxns.where((t) => t.type == TransactionType.aeps).toList();
     final cashInTxns = todayTxns.where((t) => t.type == TransactionType.cashIn).toList();
@@ -144,23 +150,19 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
               Text('Current Balances', style: theme.textTheme.titleLarge),
               const SizedBox(height: 8),
               ...accounts.where((acc) => acc.isAeps).map((acc) {
-                final open = todayBalance?.getBalance(acc.id, closing: false) ?? 0;
-                final close = todayBalance?.getBalance(acc.id) ?? 0;
                 return BalanceCard(
                   label: acc.name,
-                  opening: open,
-                  closing: close,
+                  balance: balances[acc.id] ?? 0,
+                  change: todayDeltas[acc.id] ?? 0,
                   icon: Icons.fingerprint,
                   color: theme.colorScheme.primary,
                 );
               }),
               ...accounts.where((acc) => acc.isPhonePe).map((acc) {
-                final open = todayBalance?.getBalance(acc.id, closing: false) ?? 0;
-                final close = todayBalance?.getBalance(acc.id) ?? 0;
                 return BalanceCard(
                   label: acc.name,
-                  opening: open,
-                  closing: close,
+                  balance: balances[acc.id] ?? 0,
+                  change: todayDeltas[acc.id] ?? 0,
                   icon: Icons.phone_android,
                   color: Colors.blue,
                 );
